@@ -43,6 +43,22 @@ ROWS = [
     ("chain-abort-guard.py", "cd /tmp && echo x > out.txt", QUIET),
     ("chain-abort-guard.py", "echo ====", WARN),
     ("chain-abort-guard.py", "echo '===='", QUIET),
+    # A list of names held in a variable. zsh hands `$F` over as ONE argument, so a file
+    # list from `git diff --name-only` used as a pathspec matches nothing and reads clean.
+    ("chain-abort-guard.py", 'FILES=$(git -C ../candidate diff --name-only a1b2c3d e4f5a6b) && '
+                             'echo "$FILES" && git status --porcelain -- $FILES', WARN),
+    ("chain-abort-guard.py", "F=$(find . -name '*.py'); for f in $F; do wc -l $f; done", WARN),
+    ("chain-abort-guard.py", "L=$(grep -rl TODO skills); sed -n 1,3p ${L}", WARN),
+    # No glob in these rows: an unmatched glob warns on its own and would hide the arm under test.
+    ("chain-abort-guard.py", "f=$(ls -t logs | head -3); grep -c x $f", WARN),
+    ("chain-abort-guard.py", "F=$(git diff --name-only); git add -- ${=F}", QUIET),
+    ("chain-abort-guard.py", 'F=$(git diff --name-only); echo "$F"', QUIET),
+    ("chain-abort-guard.py", "F=$(git ls-files); git log -1 --format='head $F ok'", QUIET),
+    ("chain-abort-guard.py", 'F=$(git ls-files); git commit -m "files: $F done"', QUIET),
+    ("chain-abort-guard.py", "F=$(git ls-files); echo $F", QUIET),
+    ("chain-abort-guard.py", "F=$(grep -l x a.py b.py | head -1); wc -l $F", QUIET),
+    ("chain-abort-guard.py", "H=$(git rev-parse HEAD); git show $H", QUIET),
+    ("chain-abort-guard.py", "D=$(ls -d runs); cat $D/out.txt", QUIET),
     ("shell-status-guard.py", "until ! pgrep -f myjob; do sleep 1; done", BLOCK),
     ("shell-status-guard.py", 'cmd | tail -5; echo "EXIT=$?"', WARN),
     ("shell-status-guard.py", 'cmd > log 2>&1; echo "EXIT=$?"', QUIET),

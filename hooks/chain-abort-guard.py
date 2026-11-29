@@ -756,6 +756,49 @@ def command_var(command):
     return None
 
 
+# A LIST kept in a variable: `F=$(git diff --name-only ...)`, then `git status -- $F`.
+# zsh hands the whole list over as ONE argument, so a pathspec, a file list or a `for f in $F`
+# loop sees one long name, matches nothing, and the check reads clean. Only a lister whose
+# output is a list of names counts, and one cut to a single line by head/tail -1 is quiet.
+_LIST_ASSIGN = re.compile(r"(?:^|(?<=[\s;&|(]))(?:(?:export|local|typeset|declare|readonly)\s+)?"
+                          r"([A-Za-z_]\w*)=\$\(([^()]*)\)")
+_LISTER = re.compile(r"--name-only|--name-status|\bls-files\b|\bgrep\s+-[A-Za-z]*[lL]|\bfind\s"
+                     r"|(?:^|[\s;|&(])ls(?:\s|$)")
+_ONE_LINE = re.compile(r"\|\s*(?:head|tail)\s+-(?:n\s*)?1\s*$")
+_PRINTERS = {"echo", "printf", "print"}
+_SEGMENT_END = re.compile(r"[;&|\n(]")
+
+
+def list_var(command):
+    """The text where a LIST of names kept in a variable is passed on unquoted as `$NAME`, or None.
+
+    zsh does not split a parameter into words, so after `F=$(git diff --name-only a b)` the
+    word `$F` is ONE argument holding every name and the newlines between them: `git status
+    -- $F` asks about a path nobody has and prints nothing, which reads as clean. Fires only
+    on an assignment it can SEE earlier in the same command, from a lister (`--name-only`,
+    `ls-files`, `grep -l`, `find`, `ls`) not cut to one line; quiet on a quoted use, on
+    `${=F}`, and when the command word is echo, printf or print.
+    """
+    text = _strip_heredocs(command)
+    single, double = _quote_state(text)
+    lists = {}
+    for m in _LIST_ASSIGN.finditer(text):
+        body = m.group(2)
+        if single[m.start(1)] or double[m.start(1)] or not _LISTER.search(body) or _ONE_LINE.search(body):
+            continue
+        lists.setdefault(m.group(1), m.end())
+    for name, after in lists.items():
+        use = re.compile(r"(?<![\w\"'=$/])\$(?:\{%s\}|%s)(?=[\s;&|)`]|$)" % (name, name))
+        for u in use.finditer(text, after):
+            if single[u.start()] or double[u.start()]:
+                continue
+            words = _SEGMENT_END.split(text[:u.start()])[-1].split()
+            if words and words[0] in _PRINTERS:
+                continue
+            return text[max(0, after - 80):u.end()].strip()[:160] or "$" + name
+    return None
+
+
 def _glob_only(command, cwd):
     """The arms that need no write and no delete, lowest priority. See step 2 below."""
     hit = option_glob(command)
@@ -767,6 +810,9 @@ def _glob_only(command, cwd):
     hit = command_var(command)
     if hit:
         return "warn-cmdvar", hit, ""
+    hit = list_var(command)
+    if hit:
+        return "warn-listvar", hit, ""
     hit = nonmatching_glob(command, cwd)
     if hit:
         return "warn-nomatch", hit, ""
@@ -920,6 +966,19 @@ def main():
             "it comes back EMPTY, so a later clause runs with an empty value (an id, a path).\n"
             "  Use a function: q() { psql -h host -At -c \"$1\"; }, or an array: "
             "P=(psql -h host); $P -c ..., or ${=P} to split on purpose.\n"
+            % (risky[:160],)
+        )
+
+    if severity == "warn-listvar":
+        return _emit_warn(
+            "CHAIN-ABORT WARNING (not blocked, proceed if intended):\n"
+            "  A list of names is kept in a variable and passed on unquoted as `$NAME`.\n\n"
+            "  the text : %s\n\n"
+            "  zsh does not split a variable into words, so the whole list arrives as ONE "
+            "argument: a pathspec or file list matches nothing, a `for f in $NAME` loop runs "
+            "once, and an empty answer then reads as \"nothing found\".\n"
+            "  Use ${=NAME} to split on purpose, pipe the list into `xargs`, or read it with "
+            "`while read f; do ...; done`.\n"
             % (risky[:160],)
         )
 

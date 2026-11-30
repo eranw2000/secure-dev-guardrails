@@ -616,6 +616,20 @@ WARN_RULES = [
      "mv overwrites the destination silently when it already exists"),
 ]
 
+# A filter-repo run with no --refs rewrites every commit from the root. GitHub signs the
+# commits it makes (squash merges), filter-repo drops those signatures, so every signed
+# commit gets a new id and loses its Verified mark even where its content is unchanged.
+FILTER_REPO_RE = re.compile(r"^git\s+filter-repo\b")
+FILTER_REPO_LIMITED = re.compile(r"\s--refs(\s|=)")
+FILTER_REPO_READ_ONLY = re.compile(r"\s(--version|--help|-h|--analyze|--dry-run)(\s|$)")
+UNLIMITED_FILTER_REPO = (
+    "UNLIMITED history rewrite: with no --refs, filter-repo rewrites every commit from the "
+    "root. Commits GitHub signed lose their signature, so each one gets a new id and loses "
+    "its Verified mark even where nothing in it changed. Limit it to the commits that "
+    "hold what you remove: FIRST=$(git log --format=%h -- <path> | tail -1), then add "
+    "--refs $FIRST~1..main. Run it on a clone of a saved bundle, and push with "
+    "--force-with-lease.")
+
 INLINE_DESTRUCTIVE = re.compile(
     r"(shutil\.rmtree|os\.removedirs|os\.remove|os\.unlink|Path\([^)]*\)\.unlink"
     r"|\.unlink\(|rmdir\(|fs\.rmSync|fs\.unlinkSync|rimraf)")
@@ -760,6 +774,10 @@ def check_segment(seg, cwd, all_segs, idx, piped_to_interpreter=False, fixed_cwd
             return "warn", (
                 "an inline script deletes files; confirm the path it targets "
                 "before relying on the result")
+
+    if (words and FILTER_REPO_RE.search(gseg) and not FILTER_REPO_LIMITED.search(gseg)
+            and not FILTER_REPO_READ_ONLY.search(gseg)):
+        return "warn", UNLIMITED_FILTER_REPO
 
     for rx, why in WARN_RULES:
         if rx.search(gseg if words else seg):

@@ -90,6 +90,24 @@ LANDS_IN = [
 ]
 
 
+def warning_text(hook: str, command: str, home: str) -> str:
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "ci", "cwd": home,
+               "tool_input": {"command": command}}
+    env = dict(os.environ, HOME=home, USERPROFILE=home, SHELL="/bin/zsh")
+    done = subprocess.run([sys.executable, str(HOOKS / hook)], input=json.dumps(payload), capture_output=True,
+                          text=True, encoding="utf-8", env=env, cwd=home)
+    return done.stdout
+
+
+# A filter-repo rewrite with no --refs gets the warning that names the --refs limit; a limited
+# or read-only call keeps the plain history-rewrite warning.
+FILTER_REPO_TEXT = [
+    ("git -C repo filter-repo --invert-paths --path old-folder/", True),
+    ("git -C repo filter-repo --refs abc123~1..main --invert-paths --path old-folder/", False),
+    ("git filter-repo --version", False),
+]
+
+
 def verdict(hook: str, command: str, home: str, shell: str = "/bin/zsh") -> str:
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "ci", "cwd": home,
                "tool_input": {"command": command}}
@@ -133,13 +151,19 @@ def main() -> int:
         got = verdict("chain-abort-guard.py", "echo ====", home, shell="/bin/bash")
         if got != QUIET:
             failed.append("chain-abort-guard.py 'echo ====' under bash: got %s, want %s" % (got, QUIET))
+        for command, names_refs in FILTER_REPO_TEXT:
+            text = warning_text("destructive-command-guard.py", command, home)
+            if ("additionalContext" not in text
+                    or ("--refs $FIRST" in text) != names_refs):
+                failed.append("destructive-command-guard.py %r: --refs advice %s, want %s"
+                              % (command, "--refs $FIRST" in text, names_refs))
     os.environ.pop("GUARDS_TEST_UNSET_NAME", None)
     mod = load_secret_scan()
     for command, want in LANDS_IN:
         got = lands_in(mod, command)
         if got != want:
             failed.append("secret-scan-git %r: got %s, want %s" % (command, got, want))
-    total = len(ROWS) + 1 + len(LANDS_IN)
+    total = len(ROWS) + 1 + len(FILTER_REPO_TEXT) + len(LANDS_IN)
     for line in failed:
         print("FAIL", line)
     print("%d of %d passed" % (total - len(failed), total))

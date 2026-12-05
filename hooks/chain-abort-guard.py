@@ -286,7 +286,7 @@ def _glob_scan(text, per_line):
                 # Backslash escapes inside "..." and inside $'...' (ANSI-C quoting,
                 # where `\\'` is an apostrophe and does NOT close the string).
                 if c == "\\" and quote in ('"', "$'"):
-                    buf.append(c)
+                    buf.append(line[i:i + 2])
                     i += 2
                     continue
                 if c == quote[-1]:
@@ -304,8 +304,10 @@ def _glob_scan(text, per_line):
                 buf.append(c)
                 i += 1
                 continue
+            # The escaped character is KEPT: dropping it would turn `My\ Dir/*`
+            # into `My\Dir/*`, a path that exists nowhere.
             if c == "\\":
-                buf.append(c)
+                buf.append(line[i:i + 2])
                 i += 2
                 continue
             # An unquoted `#` starting a word opens a comment, so an apostrophe in
@@ -416,6 +418,109 @@ def _glob_dir(scannable, cwd):
     return target if os.path.isdir(target) else None
 
 
+def _glob_pattern(word):
+    """The shell word as a Python glob pattern, or None when it cannot be read here.
+
+    Quotes are REMOVED and what they held is escaped, so `"My Folder"/*` becomes
+    `My Folder/*` and `"x[1]"/*` keeps its brackets literal. A backslash escapes
+    the next character the same way, and a backslash-newline joins two lines.
+    An unbalanced quote returns None: the arm skips what it cannot read. Words carrying
+    `$` (so `$'...'` too) never reach here; `nonmatching_glob` skips them first.
+    """
+    out = []
+    quote = None
+    i, n = 0, len(word)
+    while i < n:
+        c = word[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                out.append(globmod.escape(c))
+            i += 1
+            continue
+        if quote == '"':
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            # Inside "...", a backslash escapes only these; anywhere else it is literal.
+            if c == "\\" and i + 1 < n and word[i + 1] in '"\\$`\n':
+                if word[i + 1] != "\n":
+                    out.append(globmod.escape(word[i + 1]))
+                i += 2
+                continue
+            out.append(globmod.escape(c))
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 < n and word[i + 1] != "\n":
+                out.append(globmod.escape(word[i + 1]))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return None if quote else "".join(out)
+
+
+# Commands that read and never create a file, so a glob after them is checked against
+# a folder they cannot have changed. An ALLOW list on purpose: a command that is not on
+# it may create what the glob matches, and the warning then says "may".
+_READ_ONLY_HEADS = {
+    "ls", "cat", "head", "tail", "wc", "du", "df", "grep", "egrep", "fgrep", "rg",
+    "echo", "printf", "pwd", "cd", "test", "[", "[[", "stat", "file", "which", "type",
+    "true", "false", "sort", "uniq", "cut", "tr", "basename", "dirname", "realpath",
+    "readlink", "date", "sleep", "jq", "diff", "cmp", "shasum", "md5", "whoami", "find",
+}
+# `find` is read-only only without these.
+_FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0",
+                 "-fprintf", "-fls"}
+_SHELL_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "(",
+                   "done", "fi", "esac", "}", ")"}
+
+
+def _read_only(text):
+    """True only when this clause provably creates no file. Anything unsure is False."""
+    if not text.strip():
+        return True
+    if "$(" in text or "`" in text or "<(" in text or ">(" in text or writes_file(text):
+        return False
+    try:
+        from _bash_command_parse import strip_prefixes, tokenize
+        words = strip_prefixes(tokenize(text))
+    except Exception:  # noqa: BLE001 - unbalanced quotes or a missing helper
+        return False
+    while words and words[0] in _SHELL_KEYWORDS:
+        words = words[1:]
+    if not words:
+        return True
+    head = os.path.basename(words[0])
+    if head not in _READ_ONLY_HEADS:
+        return False
+    return not (head == "find" and _FIND_ACTIONS.intersection(words[1:]))
+
+
+def _may_create_first(scannable, word):
+    """The earlier clause that may create what `word` matches, or None.
+
+    None means every clause before the glob provably creates nothing, so "matches nothing
+    now" is also what zsh will see. When the glob's own clause cannot be located, the
+    first clause is returned: unsure reads as "may", never as certain.
+    """
+    cl = clauses(scannable)
+    for idx, (text, _op) in enumerate(cl):
+        if word in text:
+            for earlier, _eop in cl[:idx]:
+                if not _read_only(earlier):
+                    return earlier.strip()
+            return None
+    return cl[0][0].strip() if cl else scannable.strip()
+
+
 def nonmatching_glob(command, cwd):
     """An unquoted glob that matches NOTHING right now, or None.
 
@@ -442,7 +547,10 @@ def nonmatching_glob(command, cwd):
             continue
         if any(ch in word for ch in "$`~") or "**" in word:
             continue
-        pattern = word if os.path.isabs(word) else os.path.join(cwd, word)
+        pattern = _glob_pattern(word)
+        if not pattern:
+            continue
+        pattern = pattern if os.path.isabs(pattern) else os.path.join(cwd, pattern)
         try:
             if not globmod.glob(pattern):
                 return word
@@ -815,6 +923,12 @@ def _glob_only(command, cwd):
         return "warn-listvar", hit, ""
     hit = nonmatching_glob(command, cwd)
     if hit:
+        # An earlier clause that may create the match (`mkdir -p d && cp x d/ && du d/*`)
+        # turns "matches nothing" into a guess about the future, so the warning says "may"
+        # and names that clause. It still fires: `mkdir -p d && ls d/*` really aborts.
+        maker = _may_create_first(_strip_case_labels(_strip_heredocs(command)), hit)
+        if maker:
+            return "warn-maynomatch", hit, maker
         return "warn-nomatch", hit, ""
     return None
 
@@ -1000,11 +1114,20 @@ def main():
             % (risky[:160],)
         )
 
-    if severity == "warn-nomatch":
+    if severity in ("warn-nomatch", "warn-maynomatch"):
+        if severity == "warn-nomatch":
+            head = ("  This glob matches NOTHING in the current directory, so zsh stops "
+                    "before it runs anything that uses it.\n")
+        else:
+            head = ("  This glob matches nothing RIGHT NOW, so it may match nothing when "
+                    "zsh reaches it. An earlier part of the same command may create what "
+                    "it matches, which this check cannot see:\n"
+                    "    %s\n"
+                    "  If that leaves the glob still matching nothing, zsh stops before it "
+                    "runs anything that uses it.\n" % write[:160])
         return _emit_warn(
             "CHAIN-ABORT WARNING (not blocked, proceed if intended):\n"
-            "  This glob matches NOTHING in the current directory, so zsh stops before "
-            "it runs anything that uses it.\n"
+            + head +
             "    as a command's argument (`ls x/*.md`): that command and every clause "
             "chained after it with `&&` are skipped; clauses after `;` still run.\n"
             "    in a `for ... in` list, after `>`, or in an array value: zsh abandons "

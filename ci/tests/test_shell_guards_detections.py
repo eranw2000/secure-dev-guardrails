@@ -89,6 +89,22 @@ LANDS_IN = [
     ("for p in /x/*; do git -C $p push; done", None),
 ]
 
+# A glob after a quoted or escaped folder name is read the way the shell reads it. These rows
+# run in their own folder holding `My Folder/a.txt`: (command, what the warning must say,
+# or None for quiet). "certain" is the plain no-match warning, "may" the one that names an
+# earlier part of the command that can create what the glob matches.
+QUOTED_GLOB = [
+    ('ls "My Folder"/*', None),
+    ("ls 'My Folder'/*", None),
+    ("ls My\\ Folder/*", None),
+    ('ls "No Such Folder"/*', "certain"),
+    ("ls missing/*", "certain"),
+    ("echo start && ls missing/*", "certain"),
+    ("mkdir -p made && ls made/*", "may"),
+    ("mkdir -p made && cp x made/ && wc -l made/*", "may"),
+]
+QUOTED_GLOB_SAYS = {"certain": "matches NOTHING in the current directory", "may": "may match nothing"}
+
 
 def warning_text(hook: str, command: str, home: str) -> str:
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "ci", "cwd": home,
@@ -157,13 +173,25 @@ def main() -> int:
                     or ("--refs $FIRST" in text) != names_refs):
                 failed.append("destructive-command-guard.py %r: --refs advice %s, want %s"
                               % (command, "--refs $FIRST" in text, names_refs))
+    with tempfile.TemporaryDirectory() as home:
+        (Path(home) / "My Folder").mkdir()
+        (Path(home) / "My Folder" / "a.txt").write_text("x", encoding="utf-8")
+        for command, says in QUOTED_GLOB:
+            text = warning_text("chain-abort-guard.py", command, home)
+            if says is None:
+                ok = "additionalContext" not in text
+            else:
+                ok = "additionalContext" in text and QUOTED_GLOB_SAYS[says] in text
+            if not ok:
+                failed.append("chain-abort-guard.py %r: want %s, got %s"
+                              % (command, says or "quiet", text.strip()[:160] or "quiet"))
     os.environ.pop("GUARDS_TEST_UNSET_NAME", None)
     mod = load_secret_scan()
     for command, want in LANDS_IN:
         got = lands_in(mod, command)
         if got != want:
             failed.append("secret-scan-git %r: got %s, want %s" % (command, got, want))
-    total = len(ROWS) + 1 + len(FILTER_REPO_TEXT) + len(LANDS_IN)
+    total = len(ROWS) + 1 + len(FILTER_REPO_TEXT) + len(QUOTED_GLOB) + len(LANDS_IN)
     for line in failed:
         print("FAIL", line)
     print("%d of %d passed" % (total - len(failed), total))

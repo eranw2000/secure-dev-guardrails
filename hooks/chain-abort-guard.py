@@ -419,12 +419,12 @@ def _glob_dir(scannable, cwd):
 
 
 def _glob_pattern(word):
-    """The shell word as a Python glob pattern, or None when it cannot be read here.
+    """The shell word as a Python glob pattern, or None when a quote is left open.
 
     Quotes are REMOVED and what they held is escaped, so `"My Folder"/*` becomes
     `My Folder/*` and `"x[1]"/*` keeps its brackets literal. A backslash escapes
     the next character the same way, and a backslash-newline joins two lines.
-    An unbalanced quote returns None: the arm skips what it cannot read. Words carrying
+    An unbalanced quote returns None and the arm skips that word. Words carrying
     `$` (so `$'...'` too) never reach here; `nonmatching_glob` skips them first.
     """
     out = []
@@ -1121,7 +1121,7 @@ def main():
         else:
             head = ("  This glob matches nothing RIGHT NOW, so it may match nothing when "
                     "zsh reaches it. An earlier part of the same command may create what "
-                    "it matches, which this check cannot see:\n"
+                    "it matches:\n"
                     "    %s\n"
                     "  If that leaves the glob still matching nothing, zsh stops before it "
                     "runs anything that uses it.\n" % write[:160])

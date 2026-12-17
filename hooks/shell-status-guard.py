@@ -88,7 +88,6 @@ TIMEOUT_NAMES = ("timeout", "gtimeout")
 # warning stops being read. Gated on this list it fires rarely. Add the names of
 # your own long-running commands here.
 SLOW_RUNNERS = (
-    "codex_delegate", "codex exec",
     "docker build", "docker compose", "docker-compose",
     "npm run build", "npm build", "pytest",
 )
@@ -499,7 +498,7 @@ def redirect_then_display(command, background=False):
 
     THE FIFTH SHAPE.
 
-        codex_delegate.py ... > codex.log 2>&1; echo "EXIT=$?"; tail -5 codex.log
+        long_job ... > job.log 2>&1; echo "EXIT=$?"; tail -5 job.log
 
     There is no pipe anywhere, so `status_after_pipe` does not apply. The harness
     can move a long foreground call to the background at the ten-minute ceiling,
@@ -566,30 +565,6 @@ def missing_timeout(command):
                 return " ".join(words)
     return None
 
-
-def raw_codex_exec(command):
-    """The offending segment, or None.
-
-    `codex exec` typed as a shell command bypasses the runner that owns its four
-    traps. With no stdin given it prints `Reading additional input from stdin...`
-    and waits until the ten-minute Bash ceiling kills it.
-    
-    The runner, skills/_shared/codex_delegate.py, spawns it as an argv list rather
-    than as a shell command line, so it never reaches this hook. A command that already
-    closes stdin has dealt with the trap this warns about, so it stays quiet.
-    """
-    try:
-        groups = command_groups(command)
-    except (UnparseableCommand, ValueError):
-        return None
-    for group in groups:
-        for stage in group:
-            tokens = strip_prefixes(stage)
-            if len(tokens) >= 2 and _cmd_word(stage) == "codex" and tokens[1] == "exec":
-                if "/dev/null" in command:
-                    return None
-                return " ".join(tokens)
-    return None
 
 
 # A `while`/`until` loop that waits on `pgrep -f ...` or `ps ... | grep ...`.
@@ -786,6 +761,23 @@ def _git_grep_mode(args):
     return mode
 
 
+_BASH_PIPESTATUS = re.compile(r"\$\{?PIPESTATUS\b")
+_SINGLE_QUOTED = re.compile(r"'[^']*'")
+
+
+def bash_pipestatus(command):
+    """The `$PIPESTATUS` / `${PIPESTATUS...` text when the command reads bash's array, or None.
+
+    Called only when zsh runs the command: there the array is lowercase `pipestatus` and
+    1-indexed, so `${PIPESTATUS[0]}` expands to an empty string and whatever reads it is
+    reading nothing. Single-quoted text and heredoc bodies expand nothing, so they are
+    skipped; a bare word (`grep PIPESTATUS`) has no `$` and never matches.
+    """
+    text = _SINGLE_QUOTED.sub("", _HEREDOC_BODY.sub("\n", command))
+    m = _BASH_PIPESTATUS.search(text)
+    return m.group(0) if m else None
+
+
 def posix_escape_no_match(command, _depth=0):
     """(tool, pattern) for a `git grep -E` or `sed` pattern holding \\b \\s \\w \\d (or their
     capitals), else None. Those tools use POSIX regex on this Mac, where the escapes match
@@ -830,16 +822,16 @@ def build_message(command, background=False):
     pipeline = status_after_pipe(command)
     colon_mod = zsh_colon_modifier(command) if zsh else None
     no_split = zsh_no_split(command) if zsh else None
+    bash_pstat = bash_pipestatus(command) if zsh else None
     timeout_seg = missing_timeout(command)
     bg_pipeline = background_pipeline(command, background)
-    codex_seg = raw_codex_exec(command)
     redirect_chain = redirect_then_display(command, background)
     detached = detached_work(command)
     writer = writer_into_tail(command)
     cut_list = cut_failure_list(command)
     if (not pipeline and not timeout_seg and not bg_pipeline and not colon_mod
-            and not no_split and not posix_esc
-            and not codex_seg and not redirect_chain and not detached and not writer
+            and not no_split and not posix_esc and not bash_pstat
+            and not redirect_chain and not detached and not writer
             and not cut_list):
         return None
 
@@ -972,6 +964,16 @@ def build_message(command, background=False):
             % (posix_esc[0], posix_esc[1][:160])
         )
 
+    if bash_pstat:
+        parts.append(
+            "\n  PIPESTATUS IS EMPTY IN ZSH: `%s` is bash's array. The shell here is zsh,\n"
+            "  where it is lowercase `pipestatus` AND 1-indexed, so this reads an empty\n"
+            "  string and the status it was meant to check is never read.\n\n"
+            "  Best: no pipe at all:   cmd > out.txt 2>&1; echo \"EXIT=$?\"   (then read out.txt)\n"
+            "  zsh spelling:           ${pipestatus[1]}   (the FIRST stage)\n"
+            ""
+            % bash_pstat
+        )
     if colon_mod:
         parts.append(
             "\n  zsh reads `$NAME:<letter>` as a HISTORY MODIFIER on NAME, even inside\n"
@@ -982,22 +984,6 @@ def build_message(command, background=False):
             "  every row comes back empty or zero, which reads like a clean result.\n"
             "\n  Write the variable with braces:  \"${b}:app/config.py\""
             % colon_mod[:160]
-        )
-
-    if codex_seg:
-        parts.append(
-            "\n  This calls `codex exec` directly instead of the runner that owns its\n"
-            "  traps, and stdin is not closed.\n\n"
-            "    the segment : %s\n\n"
-            "  `codex exec` READS STDIN when none is given and blocks. The tell is an\n"
-            "  output file holding only `Reading additional input from stdin...`, and\n"
-            "  the run then dies at the 10-minute Bash ceiling having done nothing.\n\n"
-            "  Close stdin in the same breath: append `< /dev/null` to the command.\n"
-            "  If you installed this pack's skills (README step 2), the runner\n"
-            "  ~/.claude/skills/_shared/codex_delegate.py also handles the missing\n"
-            "  `timeout` and the writable-sandbox default; its guide is\n"
-            "  ~/.claude/skills/_shared/codex-delegation.md."
-            % codex_seg[:160]
         )
 
     if cut_list:

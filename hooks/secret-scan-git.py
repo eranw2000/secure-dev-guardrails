@@ -242,10 +242,12 @@ def _shell_single_quoted(text, start):
 def _sh_pattern_texts(path):
     """(token, env, assign) pattern texts read out of secret-scan.sh, or None.
 
-    The file's scan_text_for_secrets() runs exactly three greps, in this order:
-    `grep -Eq` over the raw text (token signatures), `grep -Ev` (the lines that
-    are READING a value from the environment, which are excluded), and a second
-    `grep -Eq` over the lowercased remainder (the assignment shape).
+    The file's scan_text_for_secrets() runs, in this order: `grep -Eq` over the
+    raw text (token signatures), an awk filter that drops a line when at
+    least one credential value on it reads the environment or a secret store and
+    every other value does too, or in a code file is one bare name (its word
+    list is the named string `ENV_READ='...'`; an older file used `grep -Ev`),
+    and a second `grep -Eq` over the lowercased remainder (the assignment shape).
     """
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -264,6 +266,13 @@ def _sh_pattern_texts(path):
             found.append((m.group(1), pattern))
     tokens = [p for kind, p in found if kind == "q"]
     excludes = [p for kind, p in found if kind == "v"]
+    # The env list is a named string, `ENV_READ='...'`, read by an awk filter that checks only
+    # the value side of a line; an older file still has `grep -Ev`.
+    m = re.compile(r"\bENV_READ=(?=')").search(src)
+    if m is not None:
+        named, _end = _shell_single_quoted(src, m.end())
+        if named is not None:
+            excludes = [named]
     if len(tokens) < 2 or len(excludes) < 1:
         return None
     return tokens[0], excludes[0], tokens[1]
@@ -302,8 +311,10 @@ def _looks_like_secret(text):
     token_re, env_re, assign_re = _sh_patterns()
     if token_re.search(text):
         return True
-    # Mirrors the .sh's `grep -Ev` line: a fragment that is READING a value from
-    # the environment or a secret store is not itself a value.
+    # A coarser copy of the .sh's ENV_READ skip: a fragment that mentions an env
+    # or secret-store word anywhere is treated as READING a value, not holding one.
+    # The .sh checks each value side; this only decides whether to redact a
+    # fragment in a message, so the coarser test is kept.
     if env_re.search(text):
         return False
     return bool(assign_re.search(text.lower()))
@@ -891,6 +902,7 @@ def _tips_label(tips):
 
 class ScannerError(Exception):
     """The scan did not produce a verdict. Never treated as clean."""
+
 
 
 def _run_gitleaks(repo, mode_args, label):

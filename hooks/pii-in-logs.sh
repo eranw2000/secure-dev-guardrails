@@ -152,6 +152,40 @@ PII_FIELD='(^|[^a-z0-9])(ssn|social_?security|e?mails?|phones?|passports?|credit
 # Context words that must be near a numeric shape for it to count as SSN / phone.
 SSN_CTX='(ssn|social)'
 PHONE_CTX='(phone|tel|mobile|cell|whatsapp)'
+# Labels: a context word written right before its number inside a string, with an optional
+# second word ("Phone number:", "Mobile no.:", "Social Security Number:", "SSN number").
+LABEL_TAIL='([^a-z0-9]{1,2}(number|num|nr|no))?'
+SSN_LABEL="(ssn|social([^a-z0-9]{1,2}security)?)${LABEL_TAIL}"
+PHONE_LABEL="(phone|telephone|tel|mobile|cell|whatsapp)${LABEL_TAIL}"
+
+# True when one of the lowercased string pieces in $1 (one per line) holds a phone label right
+# before a phone-shaped run. The run decides, in this order:
+#   digits and dots, no dash, plus or bracket -> never (an address, a decimal, a coordinate);
+#   after "mobile" or "cell", which also name builds, counts and spreadsheet cells, a phone
+#   only when it starts with + or with 0 and a digit, or has the separated US shape
+#   ((555) 123-4567, 555 123 4567); a build number, a count or a cell id beside it is not;
+#   after any other label: a phone (a dash, a plus, a bracket, spaces or bare digits).
+# The run starts at the first digit or "+" after the label, so a country code stays part of it.
+label_phone_hit() {
+  local m run
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    run=$(printf '%s' "$m" | sed -E 's/^[^0-9+]*//')
+    case "$run" in
+      *[-+\(\)]*) ;;
+      *.*) continue ;;
+    esac
+    if printf '%s' "$m" | grep -Eq '^[^a-z]?(mobile|cell)([^a-z]|$)'; then
+      case "$run" in +*|0[0-9]*) return 0 ;; esac
+      printf '%s' "$run" | grep -Eq '^\(?[2-9][0-9]{2}\)?[ .-]*[0-9]{3}[ .-][0-9]{4}' && return 0
+      continue
+    fi
+    return 0
+  done <<PIECES
+$(printf '%s\n' "$1" | grep -oE "(^|[^a-z])${PHONE_LABEL}[^a-z0-9]{0,4}"'\+?[0-9][0-9 .()-]{7,}[0-9]')
+PIECES
+  return 1
+}
 
 # Strip the BODY of every quoted string, keeping any {...} interpolation, so what is left is
 # code. A field name surviving this is a real reference (user.email, email=..., f"{user.email}");
@@ -496,6 +530,24 @@ while IFS= read -r line; do
   # A real number beside a date still hits.
   nodate=$(printf '%s' "$line" | sed -E 's/(^|[^0-9])(19|20)[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ][0-9]{2}(:[0-9]{2}){0,2})?([^0-9]|$)/\1 \7/g')
   if echo "$ctx" | grep -Eq "$PHONE_CTX" && echo "$nodate" | grep -Eq '\+?[0-9][0-9 .()-]{7,}[0-9]'; then add_hit "phone-in-log" "$line"; continue; fi
+  # The two checks above read the prose-stripped view, where a quoted string is gone. This check reads
+  # the text INSIDE each quoted string, exactly as written: nothing is cut from it, because
+  # cutting a bracket or a dotted name out of prose glues a word to a number ("cell[0][1] 12..")
+  # or deletes a real caption ("[SSN: ...]", "user.phone: ..."). The word counts only when it
+  # LABELS the number: a word start, an optional second word, then at most four
+  # non-alphanumeric characters, then the shape. A word elsewhere in a sentence still does not.
+  # Unquoted code keeps the two checks above, which already see a bare word there.
+  # An interpolation inside a string ({status.phone}, ${user.cell}) is code, not a caption, so
+  # it is replaced in the pieces by the letter x: a field name there labels nothing. A letter, not
+  # nothing, so the word before it and the number after it never join into a caption. The field-name
+  # warning below still sees it. Only a brace whose content starts like code is replaced; a
+  # dict repr ("{'phone': ...}") starts with a quote and stays.
+  pieces=$(printf '%s' "$nodate" | tr 'A-Z' 'a-z' | grep -oE "\"[^\"]*\"|'[^']*'|\`[^\`]*\`" \
+    | sed -E 's/\$?\{[a-z_][a-z0-9_.]*(\[[^]]*\])*[^}]*\}/x/g')
+  if [ -n "$pieces" ]; then
+    if printf '%s\n' "$pieces" | grep -Eq "(^|[^a-z])${SSN_LABEL}[^a-z0-9]{0,4}${PII_SSN}"; then add_hit "ssn-in-log" "$line"; continue; fi
+    if label_phone_hit "$pieces"; then add_hit "phone-in-log" "$line"; continue; fi
+  fi
 
   # NAME test last, and it only WARNS (2026-09-23). A field word in a print cannot tell
   # the value from a count, a yes/no or a label, and ten one-shape patches never closed that:

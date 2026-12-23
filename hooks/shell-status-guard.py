@@ -223,6 +223,65 @@ def writer_into_tail(command):
     return None
 
 
+_TEST_FILE = re.compile(r"(?:^|/)tests?/test_\w+\.py$")
+
+
+def _runs_a_test(stage):
+    """True when a pipeline stage runs a test file, a suite runner or pytest."""
+    for tok in stage:
+        if _TEST_FILE.search(tok) or tok.endswith("run_suite.py") or os.path.basename(tok) == "pytest":
+            return True
+    return "pytest" in stage and "-m" in stage
+
+
+def _commits(stage):
+    words = [t for t in strip_prefixes(stage) if not t.startswith("-")]
+    return bool(words) and os.path.basename(words[0]) == "git" and "commit" in words[1:4]
+
+
+def commit_after_unchecked_test(command):
+    """The test clause, when one call runs a test and LATER commits with nothing that stops the
+    commit on a failing test, or None.
+
+    Safe only as `<test> && git commit`, with the test not piped into a display filter: then
+    the commit runs on the test's own status. `;`, a newline or `||` lets the commit run
+    whatever the test printed, and a pipe into `tail` hands `&&` the filter's status.
+    """
+    scannable, _bodies = strip_heredocs(command)
+    clauses, stages, stage = [], [], []
+    for tok in tokenize(scannable.replace("\\\n", " ")):
+        if bool(tok) and tok.replace("\n", "") == "|":
+            if stage:
+                stages.append(stage)
+                stage = []
+            continue
+        if tok in OPERATORS or (tok and all(c in "|&;\n" for c in tok)):
+            if stage:
+                stages.append(stage)
+                stage = []
+            if stages:
+                clauses.append((stages, tok))
+                stages = []
+            continue
+        stage.append(tok)
+    if stage:
+        stages.append(stage)
+    if stages:
+        clauses.append((stages, ""))
+    for i, (test_stages, _op) in enumerate(clauses):
+        if not any(_runs_a_test(st) for st in test_stages):
+            continue
+        for j in range(i + 1, len(clauses)):
+            if any(_commits(st) for st in clauses[j][0]):
+                joins = [clauses[k][1] for k in range(i, j)]
+                guarded = (len(test_stages) == 1
+                           and all(op.strip() == "&&" for op in joins))
+                if not guarded:
+                    return " | ".join(" ".join(st) for st in test_stages)
+                break
+    return None
+
+
 def cut_failure_list(command):
     """The offending pipeline, or None: a FAIL/ERROR list cut short by head or tail.
 
@@ -829,10 +888,11 @@ def build_message(command, background=False):
     detached = detached_work(command)
     writer = writer_into_tail(command)
     cut_list = cut_failure_list(command)
+    commit_test = commit_after_unchecked_test(command)
     if (not pipeline and not timeout_seg and not bg_pipeline and not colon_mod
             and not no_split and not posix_esc and not bash_pstat
             and not redirect_chain and not detached and not writer
-            and not cut_list):
+            and not cut_list and not commit_test):
         return None
 
     parts = ["SHELL-STATUS WARNING (not blocked, proceed if intended):"]
@@ -995,6 +1055,17 @@ def build_message(command, background=False):
             "  EVERY failure name, or count with `grep -c` first: a `| head` can show\n"
             "  10 of 11 failures and hide the 11th."
             % cut_list[:160]
+        )
+
+    if commit_test:
+        parts.append(
+            "\n  COMMIT AFTER AN UNCHECKED TEST: this call runs a test and then commits,\n"
+            "  and nothing stops the commit when the test fails (`;`, a newline, `||`, or a\n"
+            "  pipe into a display filter before `&&`).\n\n"
+            "    the test : %s\n\n"
+            "  Run the test in its own call and read its count line first, or join it as\n"
+            "  `<test> && git commit` with no pipe after the test."
+            % commit_test[:160]
         )
 
     parts.append(

@@ -179,6 +179,29 @@ def strip_prefixes(segment):
         return s
 
 
+OPENS_A_COMMAND = re.compile(r"^(?:[({]\s*|(?:!|if|then|elif|else|while|until|do|time)\s+)")
+# The last `)` of the segment, with nothing after it but a redirection.
+CLOSES_A_BRACKET = re.compile(r"\)(?=\s*(?:(?:\d|&)?[<>][^)]*)?$)")
+
+
+def bare_command(segment):
+    """The command inside a bracket or block: `(rm -rf x)` and `then rm -rf x` are still rm.
+
+    One closing bracket goes for each opening one removed, or `(rm -rf dist)` would read as a
+    folder named `dist)`. A bracket this did not open stays, so `rm -rf $(<out/dist)` keeps its
+    target as written and is judged on it. A command with no bracket or block word in front
+    reads as it always did.
+    """
+    s = segment.strip()
+    m = OPENS_A_COMMAND.match(s)
+    while m:
+        s = s[m.end():]
+        if m.group(0)[0] == "(":
+            s = CLOSES_A_BRACKET.sub("", s, count=1)
+        m = OPENS_A_COMMAND.match(s)
+    return s.rstrip()
+
+
 def words_of(segment):
     """The segment's words after wrappers and assignments, read quote-aware.
 
@@ -711,7 +734,7 @@ def check_segment(seg, cwd, all_segs, idx, piped_to_interpreter=False, fixed_cwd
                           "and the reflog can recover it")
 
     # 2. rm -rf outside the places where deleting is the point.
-    seg = strip_prefixes(seg)
+    seg = strip_prefixes(bare_command(seg))
     targets = rm_targets(seg)
     if targets is not None and rm_is_recursive_force(seg):
         seg_vars = collect_vars(all_segs, idx + 1)

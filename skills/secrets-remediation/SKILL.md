@@ -31,8 +31,12 @@ request now and note the window during which the old credential is still active.
 
 ### 3. Confirm the leak scope in history
 Find every commit and branch that contains the value:
-- `git log -p -S '<fragment>' --all` to find commits that introduced or removed it.
-- `gitleaks detect --source . -v` for a full-history scan.
+- `gitleaks detect --source . -v --redact` first. It scans the full history and names the file and
+  commit, with the value blanked. **Never run it with `-v` and no `--redact`: it prints the secret.**
+- For any other value you need to find, put it in a file outside the repo (you, or the user, in an
+  editor, never in a command) and search by that file:
+  `git log --all --oneline --name-only -S "$(cat <file>)"`. It prints commits and file names only.
+  **Never add `-p`: it prints the line that holds the secret.** Delete the file when step 6 passes.
 Record whether it reached a shared remote (origin), a fork, or only the local branch. A
 push to a shared remote widens the blast radius and usually means the value is already public
 to anyone with repo access.
@@ -53,7 +57,7 @@ from sitting in clones and to pass scanners going forward:
   rotation in step 2 is what protects you; treat scrubbing as cleanup, not containment.
 
 ### 6. Verify
-- `gitleaks detect --source . -v` returns clean.
+- `gitleaks detect --source . -v --redact` returns clean.
 - The old credential is confirmed invalid (try it, or confirm with the issuing system).
 - The app runs on the rotated credential from the secret manager, not the repo.
 - CI secret-scan passes on the rewritten history.

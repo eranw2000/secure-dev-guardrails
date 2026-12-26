@@ -36,6 +36,12 @@ BLOCK, WARN, QUIET = "block", "warn", "quiet"
 
 ROWS = [
     ("destructive-command-guard.py", "rm -rf /srv/data", BLOCK),
+    ("destructive-command-guard.py", "(rm -rf /srv/data)", BLOCK),
+    ("destructive-command-guard.py", "{ (rm -rf /srv/data); }", BLOCK),
+    ("destructive-command-guard.py", "if true; then rm -rf /srv/data; fi", BLOCK),
+    ("destructive-command-guard.py", "for i in 1 2; do rm -rf /srv/data; done", BLOCK),
+    ("destructive-command-guard.py", "(rm -rf node_modules) > log 2>&1", QUIET),
+    ("destructive-command-guard.py", "for i in 1 2; do rm -rf dist; done", QUIET),
     ("destructive-command-guard.py", "git push --force origin main", BLOCK),
     ("destructive-command-guard.py", "git status", QUIET),
     ("destructive-command-guard.py", "git push origin main", QUIET),
